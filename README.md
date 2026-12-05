@@ -5,7 +5,6 @@ Permanent **Open Gate 3:2** recording for the **Sony ILME-FX3A** (firmware **2.0
 
 - **Normal 16:9 ⇄ Open Gate 3:2** — toggled by a **short press** of the **C1** button in **Photo** mode.
 - A **reboot always returns to Normal** (nothing is stored across power cycles).
-- In Open Gate, a **long C1 hold (≈1.5 s)** cycles the live de-squeeze ratio (optional).
 
 Zero Sony ELF binaries are modified on flash. The loader lives at `/setting/opengated` and is started
 from a 503-byte in-place edit of `/usr/bin/startBTCore.sh`; the original is saved for exact restore.

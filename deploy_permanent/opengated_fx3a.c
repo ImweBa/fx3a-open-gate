@@ -79,8 +79,7 @@ enum {
 #define FX3_DMA_LINE              64u
 
 #define OG_POLL_US                100000u        /* 100 ms poll interval */
-#define OG_C1_HOLD_TICKS          15u            /* 1.5 s hold = De-Squeeze cycle (secondary) */
-#define OG_C1_TAP_MIN             2u             /* V5: >=0.2 s press (released) = toggle Normal<->Open Gate */
+#define OG_C1_HOLD_TICKS          4u             /* V5.1: ~0.4 s short press to toggle (debounced) */
 #define OG_PERSIST_MAGIC          0x3346474fu    /* 'OGF3' */
 #define OG_PERSIST_SCHEMA         2u
 #define OG_PERSIST_PATH           "/setting/open_gate.dat"
@@ -1210,6 +1209,7 @@ static void dsq_load(uint32_t *out_idx) {
     }
 }
 
+static int dsq_save(uint32_t idx) __attribute__((unused));
 static int dsq_save(uint32_t idx) {
     if (g_ram_test) return OG_OK;   /* RAM-test: no flash writes, ever */
     if (idx >= OG_DSQ_COUNT) return OG_ERR_BAD_MODE;
@@ -2246,9 +2246,9 @@ int main(int argc, char **argv) {
     if (fd_im_ro < 0) return 4;
     int fd_devmem_ro = open("/dev/mem", O_RDONLY);
 
-    /* V5: Boot NORMAL (stock 16:9). The loader applies NOTHING at power-on. Open gate is turned on only
-     * by a C1 SHORT tap in Photo mode (see the toggle below); a reboot ALWAYS returns to Normal (no
-     * persistence). An SD override card (OPENGATE.*) can still force a mode for that one boot. */
+    /* Boot NORMAL (stock 16:9): the loader applies NOTHING at power-on. Open gate is turned on only
+     * by a C1 long-hold in Photo mode (see the toggle below); a reboot always returns to normal. An
+     * SD override card (OPENGATE.*) can still force a mode for that one boot. */
     uint32_t boot_mode = OG_MODE_OFF;
     int has_override = check_override(&boot_mode);
     dsq_load(&g_dsq_idx);
@@ -2391,11 +2391,14 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* V5: 2-mode product. Poll live C1 (0x00000066) in Photo mode:
-         *   - SHORT tap (>= OG_C1_TAP_MIN ticks, then released, i.e. a quick press < 1.5 s)
-         *       -> toggle Normal 16:9 <-> Open Gate 3:2 (+ 3:2 PB). Primary, fast.
-         *   - LONG hold (>= 1.5 s) while in Open Gate -> cycle the De-Squeeze ratio live. Secondary.
-         * A reboot always returns to Normal (no persistence). Nothing is written to flash. */
+        /* V5.1: 2-mode toggle, same proven pattern as the validated V3/V4 toggle but with a SHORT
+         * threshold. Hold C1 in Photo for OG_C1_HOLD_TICKS consecutive "pressed" reads (~0.4 s) to
+         * toggle Normal 16:9 <-> Open Gate 3:2. Fires ONCE per press (must release and re-press to
+         * toggle again) -- this strong consecutive-read debounce + one-shot is what rate-limits the
+         * heavy reconcile() write and keeps the imaging pipeline stable. A spurious blip or a quick
+         * double-tap can NOT fire back-to-back reconciles. (The old V5 release-branch tap had weak
+         * debounce and could fire rapid/spurious reconciles -> crash.) No de-squeeze gesture: it
+         * collided with the short tap and was unused; the ratio stays at 1.00x (no-op calls below). */
         int c1_down = 0;
         if (!has_override && sysmode != FX3_SYSMODE_MOVIE && !g_ae_inert) {
             c1_down = read_c1_pressed(fd_im_ro, &im);
@@ -2403,60 +2406,44 @@ int main(int argc, char **argv) {
                 if (!toggled_while_held) {
                     hold_ticks++;
                     if (hold_ticks >= OG_C1_HOLD_TICKS) {
-                        /* LONG hold: cycle De-Squeeze ratio (only meaningful in Open Gate). */
-                        if (g_applied_once && mode_has_open_gate(g_cur_mode)) {
-                            uint32_t next_dsq = (g_dsq_idx + 1u) % OG_DSQ_COUNT;
-                            int drc = apply_desqueeze_ratio(&libs, &im, next_dsq);
-                            if (drc == OG_OK) {
-                                g_dsq_idx = next_dsq;
-                                (void)dsq_save(g_dsq_idx);
-                                write_status_file(&im, sysmode, 0, "c1_dsq_cycled");
-                                show_osd_pill(&im, fd_im_ro, g_dsq_presets[g_dsq_idx].banner,
-                                              (g_dsq_idx == 0u) ? 0xaaafu : 0xfb3fu, 1000);
-                            }
+                        uint32_t next_mode = mode_has_open_gate(g_cur_mode) ? OG_MODE_OFF : OG_MODE_OPEN_GATE;
+                        /* restore the screen ratio before LEAVING open gate (no-op: ratio stays 1.00x) */
+                        if (mode_has_open_gate(g_cur_mode) && !mode_has_open_gate(next_mode) && g_dsq_idx != 0u) {
+                            (void)apply_desqueeze_ratio(&libs, &im, 0u);
                         }
-                        toggled_while_held = 1;   /* consumed this hold; no mode toggle on release */
+                        if (next_mode != OG_MODE_OFF && ae_pre_write() != 0) { /* Rule B/C note before a write */
+                            og_remove_self(&OG_CFG);
+                            write_status_file(&im, sysmode, 1, "ae_note_fail_remove");
+                            return 0;
+                        }
+                        int rc = reconcile(&libs, &im, next_mode);
+                        g_last_rc = rc;
+                        if (rc == OG_OK) {
+                            g_last_apply_tick = tick;
+                            g_cur_mode = next_mode;
+                            g_want_mode = next_mode;
+                            g_applied_once = 1;
+                            g_toggle_count++;
+                            g_apply_count++;
+                            if (mode_has_open_gate(next_mode) && g_dsq_idx != 0u) {
+                                (void)apply_desqueeze_ratio(&libs, &im, g_dsq_idx);
+                            }
+                            if (next_mode == OG_MODE_OPEN_GATE) {
+                                tally_blink(&libs, 2, 120, 120);
+                                show_osd_pill(&im, fd_im_ro, "OPEN GATE 3:2", 0x3f6fu, 1100);
+                            } else {
+                                tally_blink(&libs, 1, 450, 0);
+                                show_osd_pill(&im, fd_im_ro, "NORMAL 16:9", 0x49ffu, 1100);
+                            }
+                            write_status_file(&im, sysmode, 1, "c1_toggled");
+                        } else {
+                            write_status_file(&im, sysmode, 1, "c1_toggle_err");
+                        }
+                        toggled_while_held = 1;
                         hold_ticks = 0;
                     }
                 }
             } else {
-                /* Released C1: SHORT tap toggles Normal <-> Open Gate. */
-                if (!toggled_while_held && hold_ticks >= OG_C1_TAP_MIN) {
-                    uint32_t next_mode = mode_has_open_gate(g_cur_mode) ? OG_MODE_OFF : OG_MODE_OPEN_GATE;
-                    /* restore the De-Squeeze screen ratio before LEAVING open gate */
-                    if (mode_has_open_gate(g_cur_mode) && !mode_has_open_gate(next_mode) && g_dsq_idx != 0u) {
-                        (void)apply_desqueeze_ratio(&libs, &im, 0u);
-                    }
-                    if (next_mode != OG_MODE_OFF && ae_pre_write() != 0) { /* Rule B/C note before a write */
-                        og_remove_self(&OG_CFG);
-                        write_status_file(&im, sysmode, 1, "ae_note_fail_remove");
-                        return 0;
-                    }
-                    int rc = reconcile(&libs, &im, next_mode);
-                    g_last_rc = rc;
-                    if (rc == OG_OK) {
-                        g_last_apply_tick = tick;
-                        g_cur_mode = next_mode;
-                        g_want_mode = next_mode;
-                        g_applied_once = 1;
-                        g_toggle_count++;
-                        g_apply_count++;
-                        /* re-apply the live De-Squeeze screen ratio when ENTERING open gate */
-                        if (mode_has_open_gate(next_mode) && g_dsq_idx != 0u) {
-                            (void)apply_desqueeze_ratio(&libs, &im, g_dsq_idx);
-                        }
-                        if (next_mode == OG_MODE_OPEN_GATE) {
-                            tally_blink(&libs, 2, 120, 120);
-                            show_osd_pill(&im, fd_im_ro, "OPEN GATE 3:2", 0x3f6fu, 1100);
-                        } else {
-                            tally_blink(&libs, 1, 450, 0);
-                            show_osd_pill(&im, fd_im_ro, "NORMAL 16:9", 0x49ffu, 1100);
-                        }
-                        write_status_file(&im, sysmode, 1, "c1_toggled");
-                    } else {
-                        write_status_file(&im, sysmode, 1, "c1_toggle_err");
-                    }
-                }
                 hold_ticks = 0;
                 toggled_while_held = 0;
             }
