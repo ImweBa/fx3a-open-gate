@@ -37,6 +37,8 @@ Recommended order:
 3. **`uninstall.command`** — removes it and restores stock. Two no-card cold boots or two crashes also
    self-remove the loader automatically.
 4. **`compat_check.command`** — read-only check that this body matches the recipe (safe to share).
+5. **`status_check.command`** — read-only. If C1 does nothing, this shows whether the flashed loader
+   launched this boot and reached its C1 poll loop (`boot_trace`, `boot_claim`, `card_probe`).
 
 Deploy modes: `ramtest`, `install`, `uninstall`, `status`, `probe`, `compat`.
 

@@ -90,6 +90,7 @@ enum {
 #define OG_DSQ_COUNT              7u
 #define OG_LOCK_PATH              "/tmp_wbshd/opengated.lock"
 #define OG_STATUS_PATH            "/tmp_wbshd/opengated_status.txt"
+#define OG_BOOT_PATH              "/tmp_wbshd/opengated_boot.txt"   /* boot-progress trace (RAM, lean too) */
 #define OG_SELFCHECK_PATH         "/tmp_wbshd/opengated_selfcheck.txt"
 #define OG_COMPAT_PATH            "/tmp_wbshd/opengated_compat.txt"
 
@@ -1410,6 +1411,29 @@ static void write_status_file(const struct og_im *im, uint32_t sysmode, int c1_v
     (void)rename(tmp, OG_STATUS_PATH);
 }
 
+/* Append one boot-progress line to the RAM-disk trace so a later status check shows exactly how far
+ * boot init got (launch -> ram-disk ready -> claim -> libs -> im.elf -> armed). RAM only, cleared by
+ * a cold boot; works in the lean flashed daemon too. */
+static void boot_mark(const char *stage) {
+    int fd = open(OG_BOOT_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    (void)write(fd, stage, strlen(stage));
+    (void)write(fd, "\n", 1);
+    close(fd);
+}
+
+/* Is the RAM disk (/tmp_wbshd) mounted and writable yet? At cold boot startBTCore.sh can launch us
+ * before tmpfs is mounted, so the claim and every log would silently fail. 1 = writable. */
+static int ram_dir_writable(const char *dir) {
+    char p[256];
+    snprintf(p, sizeof(p), "%s/.og_probe", dir);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    close(fd);
+    (void)unlink(p);
+    return 1;
+}
+
 /* Read-only live verification of all 7 hardware subsystems (0 memory/flash writes). Present in
  * BOTH builds: the flashed LEAN daemon must answer --self-check, because the installer's live gate
  * copies it to the exec-capable /tmp_wbshd tmpfs and runs --self-check there (the real boot run
@@ -2200,14 +2224,24 @@ int main(int argc, char **argv) {
         daemonize();
     }
 
+    /* V5.3: at a cold boot startBTCore.sh can launch us BEFORE the RAM disk (/tmp_wbshd) is mounted,
+     * so the Rule-D claim and every log would silently fail and we'd race the camera app and lose.
+     * Wait (bounded) for the RAM disk to appear first, so the claim and all tracing actually land. */
+    if (!g_ram_test) {
+        for (int t = 0; t < 300 && !ram_dir_writable(OG_CFG.ram_dir); t++) usleep(200000); /* <=60s */
+    }
+    boot_mark("launch");
+
     /* Rule D (SAFETY.md): one helper per boot, by a claim only one program can win -- an
      * O_CREAT|O_EXCL file on the RAM disk, never a clock/uptime/count comparison. On a warm
      * hibernation resume the snapshotted daemon keeps running and this relaunch correctly loses.
      * The RAM-test path is the USB-kit-exempt "ordinary kit": it skips the claim so it can be
      * started and stopped repeatably by hand, and never writes a loader counter. */
     if (!g_ram_test && og_claim_boot(&OG_CFG) != OG_CLAIM_WON) {
+        boot_mark("claim_lost");
         return 0; /* another helper already owns this boot */
     }
+    boot_mark("claimed");
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
@@ -2225,21 +2259,27 @@ int main(int argc, char **argv) {
         if (dcfd >= 0) { (void)write(dcfd, "3\n", 2); close(dcfd); }
     }
 
+    /* V5.3: be patient at a cold boot -- we are launched early and must WIN the race against the
+     * camera app coming up, not give up after a few seconds (that was why C1 did nothing once the
+     * boot timing shifted). The daemon only polls quietly while it waits, applies nothing, and exits
+     * cleanly if the app genuinely never appears, so a long wait is safe. */
     struct og_libs libs;
-    for (int tries = 0; tries < 50; tries++) {
+    for (int tries = 0; tries < 300; tries++) {   /* <=60 s for the Sony libs to be loadable */
         if (load_sony_libs(&libs) == OG_OK) break;
         usleep(200000);
     }
-    if (!libs.osal_valloc || !libs.osal_dyn_id) return 2;
+    if (!libs.osal_valloc || !libs.osal_dyn_id) { boot_mark("giveup_libs"); return 2; }
+    boot_mark("libs_ok");
 
     struct og_im im;
     memset(&im, 0, sizeof(im));
-    for (int tries = 0; tries < 100; tries++) {
+    for (int tries = 0; tries < 900; tries++) {   /* <=180 s for im.elf (the camera app) to start */
         im.pid = find_im_pid();
         if (im.pid > 0 && find_im_maps(&im) == OG_OK) break;
         usleep(200000);
     }
-    if (im.pid <= 0 || !im.libmpr_base) return 3;
+    if (im.pid <= 0 || !im.libmpr_base) { boot_mark("giveup_im"); return 3; }
+    boot_mark("im_ok");
 
     char mem_path[64];
     snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", im.pid);
@@ -2284,6 +2324,7 @@ int main(int argc, char **argv) {
     int toggled_while_held = 0;
     uint32_t tick = 0;
 
+    boot_mark("armed");   /* reached the C1 poll loop: the daemon is live and listening */
     for (;;) {
         /* RAM-test: Ctrl-C / SIGTERM -> restore stock bytes (OFF reconcile) and exit cleanly.
          * If the restore fails for any reason, a cold boot (battery out) still clears RAM. */

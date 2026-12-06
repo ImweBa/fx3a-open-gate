@@ -84,6 +84,7 @@ static void run_status(void) {
     out_s(">> Q2: did the daemon launch this boot? (claim present => it ran past Rule D)\n");
     report_presence("daemon_binary", "/setting/opengated");
     report_presence("boot_claim", "/tmp_wbshd/opengated.boot.claim");
+    dump_file("boot_trace", "/tmp_wbshd/opengated_boot.txt", 2048);
     dump_file("opengated_status", "/tmp_wbshd/opengated_status.txt", 2048);
     out_s(">> Q2b: live card detection this boot (card_present=1 => a card was seen)\n");
     dump_file("card_probe", "/tmp_wbshd/card_probe.log", 2048);
