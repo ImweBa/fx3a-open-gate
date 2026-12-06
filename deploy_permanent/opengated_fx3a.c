@@ -79,7 +79,7 @@ enum {
 #define FX3_DMA_LINE              64u
 
 #define OG_POLL_US                100000u        /* 100 ms poll interval */
-#define OG_C1_HOLD_TICKS          4u             /* V5.1: ~0.4 s short press to toggle (debounced) */
+#define OG_C1_HOLD_TICKS          15u            /* V8: 1.5 s continuous hold to toggle (debounced) */
 #define OG_PERSIST_MAGIC          0x3346474fu    /* 'OGF3' */
 #define OG_PERSIST_SCHEMA         2u
 #define OG_PERSIST_PATH           "/setting/open_gate.dat"
@@ -90,7 +90,7 @@ enum {
 #define OG_DSQ_COUNT              7u
 #define OG_LOCK_PATH              "/tmp_wbshd/opengated.lock"
 #define OG_STATUS_PATH            "/tmp_wbshd/opengated_status.txt"
-#define OG_BOOT_PATH              "/tmp_wbshd/opengated_boot.txt"   /* boot-progress trace (RAM, lean too) */
+#define OG_BOOT_PATH              "/setting/opengated_boot.txt"     /* DIAG: boot-progress trace on flash (persists through the USB service-mode switch, unlike /tmp_wbshd) */
 #define OG_SELFCHECK_PATH         "/tmp_wbshd/opengated_selfcheck.txt"
 #define OG_COMPAT_PATH            "/tmp_wbshd/opengated_compat.txt"
 
@@ -151,6 +151,7 @@ static uint32_t g_want_mode = OG_MODE_OPEN_GATE;
 static int      g_applied_once = 0;
 __attribute__((unused)) static int g_movie_in_pb = 0;  /* retained (diagnostic), no longer read */
 static int      g_splash_shown = 0; /* 1 once OPENGATE_BOOT.BMP has displayed on this boot/wake */
+static long long g_last_boot_time = -1; /* last /proc/snsc_boot_time value: a backwards jump = warm resume */
 static uint32_t g_dsq_idx = 0;      /* 0=1.00x(3:2), 1=1.33x, 2=1.50x, 3=1.60x, 4=1.65x, 5=1.80x, 6=2.00x */
 static char     g_splash_diag[192] = "none";
 static int      g_last_rc = 0;
@@ -1422,6 +1423,12 @@ static void boot_mark(const char *stage) {
     close(fd);
 }
 
+/* Start a fresh trace at the very beginning of a boot run (truncate any previous one). */
+static void boot_mark_reset(void) {
+    int fd = open(OG_BOOT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
 /* Is the RAM disk (/tmp_wbshd) mounted and writable yet? At cold boot startBTCore.sh can launch us
  * before tmpfs is mounted, so the claim and every log would silently fail. 1 = writable. */
 static int ram_dir_writable(const char *dir) {
@@ -2170,6 +2177,32 @@ static int ae_pre_write(void) {
     return 0;
 }
 
+/* /proc/snsc_boot_time counts time since the CURRENT boot and RESETS on every boot, INCLUDING a warm
+ * hibernation resume (hardware-proven: the libIMDB slot-51 GetVersion_res fires at ~400 ms into every
+ * warm boot per this exact file). The daemon process survives the resume (it is restored from the
+ * nflasha5 snapshot and keeps running), so a BACKWARDS jump in this value is a reliable "we just
+ * resumed" signal -- even when im.elf kept its pid and the open-gate RAM patch survived in the
+ * snapshot (the case the im.elf-restart check below cannot see). Returns the value, or -1.0. */
+static long long read_boot_time(void) {
+    int fd = open("/proc/snsc_boot_time", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    /* Parse the leading integer part only (digits up to a '.' or space) -- no libc float parsing. */
+    long long v = 0; int seen = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        char c = buf[i];
+        if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); seen = 1; }
+        else if (seen) break;
+        else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        else break;
+    }
+    return seen ? v : -1;
+}
+
 int main(int argc, char **argv) {
     /* Minimal exec canary (BOTH builds): proves this binary can be execve'd from whatever
      * filesystem it currently lives on. Writes "EXEC_OK ..." to argv[2] and exits 0 -- no boot
@@ -2220,8 +2253,31 @@ int main(int argc, char **argv) {
     g_ram_test = (argc >= 2 && strcmp(argv[1], "--ram-test") == 0);
 
     int from_fserr = (argc >= 2 && strcmp(argv[1], "--from-fserr") == 0);
+
+    /* SINGLE-INSTANCE (slot-51 launch path): the libIMDB slot-51 shim re-execs us on GetVersion_init
+     * (cold boot) AND GetVersion_res (every warm boot). On a warm boot the previous daemon process is
+     * resumed from the nflasha5 snapshot and is still alive, so the shim's launch must be a clean
+     * no-op. A lifetime advisory flock on /setting is robust regardless of RAM-disk/snapshot state:
+     * the kernel releases it automatically when the holder dies, so a stale lock never blocks a real
+     * relaunch. Scoped to --from-fserr only: RAM test (foreground, user-initiated) must not write
+     * flash and is never double-launched. Held for the process lifetime (fd intentionally kept open). */
     if (from_fserr) {
+        int lock_fd = open("/setting/opengated.lock", O_WRONLY | O_CREAT, 0600);
+        if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+            _exit(0);   /* another daemon already holds the camera: benign duplicate, exit silently */
+        }
+        /* lock_fd deliberately left open: the lock is held until this process exits. */
+    }
+
+    /* DIAG: on the real boot/daemon run (never in RAM test -- that must not write flash) start a
+     * fresh trace on /setting and record progress, so a USB status read sees exactly how far boot
+     * init got even if /tmp_wbshd was wiped by the service-mode switch. */
+    if (!g_ram_test) { boot_mark_reset(); boot_mark("exec"); }
+
+    if (from_fserr) {
+        boot_mark("pre_daemonize");
         daemonize();
+        boot_mark("post_daemonize");
     }
 
     /* V5.3: at a cold boot startBTCore.sh can launch us BEFORE the RAM disk (/tmp_wbshd) is mounted,
@@ -2292,6 +2348,7 @@ int main(int argc, char **argv) {
      * SD override card (OPENGATE.*) can still force a mode for that one boot. */
     uint32_t boot_mode = OG_MODE_OFF;
     int has_override = check_override(&boot_mode);
+    boot_mark(has_override ? "override=1" : "override=0");
     /* V5.2: de-squeeze fully disabled. g_dsq_idx stays 0 forever -- we never load a saved ratio
      * (a stale /setting/open_gate_dsq.dat is ignored) and never apply any stretch on open-gate
      * entry. This removes the "enter open gate -> magenta frame -> power-off" crash caused by a
@@ -2307,6 +2364,7 @@ int main(int argc, char **argv) {
     if (!g_ram_test) {
         int card = card_present();
         dump_card_probe(card);               /* record live card signals BEFORE the gate decides */
+        boot_mark(card ? "card=yes" : "card=no");
         int ae = og_safety_gate(&OG_CFG, card);
         if (ae == OG_ACT_REMOVE) {
             og_remove_self(&OG_CFG);                 /* unlink /setting/opengated: next boot is stock */
@@ -2316,6 +2374,7 @@ int main(int argc, char **argv) {
         if (ae == OG_ACT_RUN_STOCK) {
             g_ae_inert = 1;                          /* first no-card boot: apply nothing, stay installed */
             g_want_mode = OG_MODE_OFF;
+            boot_mark("inert_nocard_C1_disabled");
             write_status_file(&im, 99, 0, "ae_run_stock_nocard");
         }
     }
@@ -2338,6 +2397,31 @@ int main(int argc, char **argv) {
                 write_status_file(&im, 0, 0, "ramtest_exit_nothing_applied");
             }
             break;
+        }
+
+        /* Warm-boot / hibernation-resume -> return to Normal. On a warm resume im.elf keeps its pid
+         * and the open-gate RAM patch survives in the snapshot, so the im.elf-restart check below never
+         * fires and the camera would wake still in Open Gate. Detect the resume by a BACKWARDS jump in
+         * /proc/snsc_boot_time (it resets to ~0 at every boot), then reconcile OFF (restore stock 16:9
+         * in im.elf) and reset our state to Normal. A reboot therefore always lands in Normal; hold C1
+         * to re-enter Open Gate. */
+        if (!g_ram_test) {
+            long long bt = read_boot_time();
+            if (bt >= 0) {
+                if (g_last_boot_time >= 0 && bt + 2 < g_last_boot_time && !has_override) {
+                    if (g_cur_mode != OG_MODE_OFF) {
+                        if (g_dsq_idx != 0u) (void)apply_desqueeze_ratio(&libs, &im, 0u);
+                        (void)reconcile(&libs, &im, OG_MODE_OFF);  /* im.elf still patched from snapshot */
+                    }
+                    g_want_mode = OG_MODE_OFF;
+                    g_cur_mode  = OG_MODE_OFF;
+                    g_applied_once = 0;        /* re-arm the Normal/C1 path (OFF writes nothing more) */
+                    hold_ticks = 0;
+                    toggled_while_held = 0;
+                    write_status_file(&im, 99, 0, "resume_reset_to_normal");
+                }
+                g_last_boot_time = bt;
+            }
         }
 
         uint32_t sysmode = FX3_SYSMODE_MOVIE;
@@ -2438,8 +2522,8 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* V5.1: 2-mode toggle, same proven pattern as the validated V3/V4 toggle but with a SHORT
-         * threshold. Hold C1 in Photo for OG_C1_HOLD_TICKS consecutive "pressed" reads (~0.4 s) to
+        /* V8: 2-mode toggle, the validated V3 1.5 s-hold pattern. Hold C1 in Photo for
+         * OG_C1_HOLD_TICKS consecutive "pressed" reads (~1.5 s) to
          * toggle Normal 16:9 <-> Open Gate 3:2. Fires ONCE per press (must release and re-press to
          * toggle again) -- this strong consecutive-read debounce + one-shot is what rate-limits the
          * heavy reconcile() write and keeps the imaging pipeline stable. A spurious blip or a quick

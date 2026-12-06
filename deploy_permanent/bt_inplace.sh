@@ -1,5 +1,6 @@
 #!/bin/sh
-[ -x /setting/opengated ] && /setting/opengated --from-fserr </dev/null >/dev/null 2>&1 &
+echo>/tmp/og_bt.log
+(n=0;while [ ! -x /setting/opengated ] && [ $n -lt 60 ];do sleep 1;n=$((n+1));done;/setting/opengated --from-fserr </dev/null >/dev/null 2>&1)&
 /usr/bin/btproperty.elf &
 while :
 do
@@ -17,4 +18,4 @@ do
         :
     fi
 done
-#                                                                                             
+#                   

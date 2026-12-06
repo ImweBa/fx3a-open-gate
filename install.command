@@ -1,5 +1,5 @@
 #!/bin/bash
-# FX3A 2.02 - PERMANENT install (flash). Reboots to Normal; short C1 tap = Normal <-> Open Gate.
+# FX3A 2.02 - PERMANENT install (flash). Reboots to Normal; hold C1 ~1.5s = Normal <-> Open Gate.
 cd "$(dirname "$0")" || exit 1
 HERE="$PWD"
 close() { echo; read -r -p "Press Return to close. "; exit "${1:-0}"; }

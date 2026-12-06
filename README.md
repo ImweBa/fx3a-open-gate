@@ -3,7 +3,7 @@
 Permanent **Open Gate 3:2** recording for the **Sony ILME-FX3A** (firmware **2.02**), with matching
 3:2 in-camera playback. Ported from the FX3 USB open-gate kit. Two-mode, finished build:
 
-- **Normal 16:9 ⇄ Open Gate 3:2** — toggled by a **short press** of the **C1** button in **Photo** mode.
+- **Normal 16:9 ⇄ Open Gate 3:2** — toggled by **holding** the **C1** button ~**1.5 s** in **Photo** mode.
 - A **reboot always returns to Normal** (nothing is stored across power cycles).
 
 Zero Sony ELF binaries are modified on flash. The loader lives at `/setting/opengated` and is started
@@ -20,25 +20,36 @@ pipeline is live.
   point `FX3_KIT_DIR` at it. Run the kit's `macos/setup.command` once first (builds its venv).
 - The camera connected over USB and **not** in Movie mode.
 
-## Use
+## Installation (do this in order)
 
-Run the included `.command` launchers (double-click), or call the deploy script directly:
+The loader is launched at boot from the camera's **Bluetooth** start-up script, so the Bluetooth
+function **must be enabled** or the loader never starts.
+
+1. **Enable Bluetooth** on the camera: **Menu → Network → Bluetooth Function → On** (and **Airplane
+   Mode → Off**). This is required — without it nothing will launch at boot.
+2. Set the camera to **Photo** mode (not Movie), and connect it over USB.
+3. **`compat_check.command`** — read-only check that this body matches the recipe.
+4. **`install.command`** — flashes the permanent loader (type `FLASH FX3A` to confirm).
+5. **Power the camera off and remove the battery for ~10 seconds** (a true cold boot).
+6. **Reinsert the battery** and power on. Done — in Photo mode, **hold C1 ~1.5 s** to toggle
+   Normal 16:9 ⇄ Open Gate 3:2. A reboot returns to Normal; hold C1 again to re-enter Open Gate.
+
+Optional before step 3: **`ram_test.command`** runs the loader from a RAM disk (writes nothing to
+flash; a cold boot clears it) so you can confirm the C1 hold toggles Open Gate on your body first.
+
+To remove it: **`uninstall.command`** restores 100% stock. Two no-card cold boots in a row, or two
+crashes in a row, also self-remove the loader automatically (no computer needed).
+
+If C1 does nothing after the cold boot, run **`status_check.command`** (read-only): it shows whether
+the loader launched this boot and reached its C1 poll loop (`boot_trace`, `boot_claim`, `card_probe`).
+First thing to re-check: Bluetooth is **On** and Airplane Mode is **Off**.
+
+You can also call the deploy script directly:
 
 ```bash
 export FX3_KIT_DIR=/path/to/fx3-open-gate-test
-sudo FX3_KIT_DIR="$FX3_KIT_DIR" "$FX3_KIT_DIR/macos/.venv/bin/python" -I -B deploy_permanent/run_deploy_fx3a.py ramtest --go --firmware 2.02
+sudo FX3_KIT_DIR="$FX3_KIT_DIR" "$FX3_KIT_DIR/macos/.venv/bin/python" -I -B deploy_permanent/run_deploy_fx3a.py install --go --firmware 2.02
 ```
-
-Recommended order:
-
-1. **`ram_test.command`** — runs the loader from a RAM disk (writes nothing to flash; a cold boot
-   clears it). Confirm the C1 short-press toggles Normal ⇄ Open Gate on your body first.
-2. **`install.command`** — flashes the permanent loader (type `FLASH FX3A` to confirm).
-3. **`uninstall.command`** — removes it and restores stock. Two no-card cold boots or two crashes also
-   self-remove the loader automatically.
-4. **`compat_check.command`** — read-only check that this body matches the recipe (safe to share).
-5. **`status_check.command`** — read-only. If C1 does nothing, this shows whether the flashed loader
-   launched this boot and reached its C1 poll loop (`boot_trace`, `boot_claim`, `card_probe`).
 
 Deploy modes: `ramtest`, `install`, `uninstall`, `status`, `probe`, `compat`.
 

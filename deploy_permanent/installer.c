@@ -17,12 +17,22 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#if !MODE_UNINSTALL
+#if !MODE_UNINSTALL && !MODE_SLOT51
 #ifdef OG_LEAN_PAYLOAD
 #include "og_payload_lean.h"   /* LEAN daemon (no diagnostic modes): the permanently-flashed binary */
 #else
 #include "og_payload.h"
 #endif
+#endif
+#if MODE_SLOT51
+/* The libIMDB slot-51 launcher shim (og_slot51.c -> libopengate.so), embedded for the dedicated
+ * slot-51 install lib. OG_SLOT51_PAYLOAD[], OG_SLOT51_LEN, OG_SLOT51_SHA256[32]. */
+#include "og_slot51_payload.h"
+#endif
+#if MODE_UNINSTALL
+/* Factory-stock startBTCore.sh bytes, so uninstall can restore it in-place even when /setting was
+ * wiped by a factory reset (no pre-existing backup). OG_BT_STOCK[503], OG_BT_STOCK_LEN, _SHA256[32]. */
+#include "og_bt_stock.h"
 #endif
 
 #define RESULT_PATH       "/tmp_wbshd/readcheck_result.txt"
@@ -118,6 +128,7 @@ static const uint8_t SHA_IMDB_STOCK[32] = {
     0x6c,0xea,0xea,0x43,0x2b,0xc7,0xc4,0x64,0x58,0x97,0xc2,0xf1,0x27,0x29,0x41,0xb3,
     0x3b,0x0c,0x04,0x11,0x5e,0xc6,0x2f,0xfa,0x00,0x0b,0x37,0xfa,0xf3,0xd8,0x51,0x7d
 };
+#if !MODE_SLOT51   /* fserr/get_finger_print/startBTCore pins: used by install & uninstall only */
 static const uint8_t SHA_FSERR_STOCK[32] = {
     0xf3,0x4e,0xab,0xc4,0x1d,0x26,0x03,0xf8,0xe5,0x7e,0x19,0x27,0xcf,0x79,0xfb,0x92,
     0x7d,0x4f,0x17,0x00,0xdd,0xfb,0xd2,0xaa,0x62,0x2e,0x08,0x7e,0x4c,0xa6,0x2c,0x13
@@ -130,6 +141,16 @@ static const uint8_t SHA_BT_STOCK[32] = {
     0xe3,0xfa,0xbc,0x3c,0x31,0xba,0xfb,0x47,0x2b,0x5f,0x3e,0x83,0xd3,0x6c,0x2e,0x0c,
     0x0f,0xa5,0xd1,0xc7,0x17,0xe7,0xde,0x64,0xca,0x75,0xb9,0xab,0x0f,0x91,0x17,0xb1
 };
+#if !MODE_UNINSTALL
+/* Older in-place patch (V1-V4 hook format, exact 503 B): recognized as a valid start state so a body
+ * still carrying it (e.g. a V3 flash whose /setting backup was wiped by a factory reset) can be
+ * re-patched IN-PLACE to the current V8 hook. Overwriting it is safe: same path, same inode, 503 B. */
+static const uint8_t SHA_BT_OLDPATCH[32] = {
+    0x5d,0x35,0x15,0x73,0xfa,0x20,0xfd,0x3f,0xef,0x39,0xef,0x4d,0x17,0x04,0xc5,0x6a,
+    0x5b,0x86,0x6e,0xa0,0x2f,0x11,0xf5,0xf5,0xde,0x6e,0x29,0x88,0xba,0xf9,0xa9,0xd4
+};
+#endif
+#endif
 
 /* Minimal freestanding SHA-256 */
 static const uint32_t K256[64] = {
@@ -261,6 +282,7 @@ static int write_all_sync(const char *path, const uint8_t *buf, uint64_t len, ui
 /* Overwrite existing file STRICTLY IN-PLACE (O_WRONLY, NO O_CREAT, NO O_TRUNC, NO rename!)
  * Preserves exact ext2 inode number, file size, and data block pointer for nflasha5 hibernation!
  */
+#if !MODE_SLOT51
 static int write_inplace_sync(const char *path, const uint8_t *buf, uint64_t len) {
     int fd = open(path, O_WRONLY);
     if (fd < 0) return -1;
@@ -274,6 +296,25 @@ static int write_inplace_sync(const char *path, const uint8_t *buf, uint64_t len
     close(fd);
     return (f == 0) ? 0 : -3;
 }
+#endif
+
+#if MODE_SLOT51
+/* Overwrite len bytes at byte offset `off` of an existing file, in place (no size change, no rename).
+ * Used to repoint the 21-byte libIMDB slot-51 name field without touching the rest of the ELF. */
+static int pwrite_at_sync(const char *path, const uint8_t *buf, uint64_t len, int64_t off) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    uint64_t pos = 0;
+    while (pos < len) {
+        int64_t w = pwrite(fd, buf + pos, len - pos, off + (int64_t)pos);
+        if (w <= 0) { close(fd); return -2; }
+        pos += (uint64_t)w;
+    }
+    int f = fsync(fd);
+    close(fd);
+    return (f == 0) ? 0 : -3;
+}
+#endif
 
 struct indctr_state { int32_t on; int32_t ptn; int32_t kind; char str[8]; };
 typedef void *(*get_inst_fn)(void);
@@ -301,8 +342,19 @@ static void blink_tally(int count) {
 
 static uint8_t g_buf[75000];
 static uint8_t g_verify[75000];
-#if !MODE_UNINSTALL
+#if !MODE_UNINSTALL && !MODE_SLOT51
 static uint8_t g_bt_buf[2048];
+#endif
+
+#if MODE_SLOT51
+/* Find the first occurrence of needle[0..nlen) in hay[0..hlen); returns offset or -1. */
+static int64_t find_bytes(const uint8_t *hay, uint64_t hlen, const uint8_t *needle, uint64_t nlen) {
+    if (nlen == 0 || nlen > hlen) return -1;
+    for (uint64_t i = 0; i + nlen <= hlen; i++) {
+        if (eq_bytes(hay + i, needle, nlen)) return (int64_t)i;
+    }
+    return -1;
+}
 #endif
 
 static int restore_stock_file(const char *dst, const char *tmp, const char *bak1, const char *bak2,
@@ -344,7 +396,159 @@ static int restore_stock_file(const char *dst, const char *tmp, const char *bak1
     return 0;
 }
 
-#if !MODE_UNINSTALL
+#if MODE_SLOT51
+/* Dedicated slot-51 launcher install (runs AFTER the main install lib has placed & self-check-gated
+ * /setting/opengated). Shipped as its own small USB lib so the big daemon payload and these launcher
+ * bytes never share one lib against the 65520 B cap. Two /usr writes only, both reversible:
+ *   1. write /usr/lib/libopengate.so  (the GetVersion shim, SHA-verified)
+ *   2. repoint libIMDB.so slot-51 name "libInfraGetVersion.so" -> "libopengate.so" (21-byte field,
+ *      in place, size unchanged). Stock libIMDB.so is backed up to /setting first so uninstall
+ *      (restore_stock_file) returns it byte-exact. Aborts with 0 /usr writes unless the live daemon
+ *      self-check passes. */
+static void do_slot51(void) {
+    out_s("readcheck 1 level 98\n");
+    int64_t uid = sc6(NR_geteuid, 0, 0, 0, 0, 0, 0);
+    out_s("euid "); out_dec(uid); out_s("\n");
+    out_s("== FX3A Permanent Open-Gate slot-51 launcher (libIMDB id 0x32f -> /usr/lib/libopengate.so) ==\n");
+    if (uid != 0) { out_s("!! ABORT: not root\n"); return; }
+
+    drop_caches();
+
+    /* Gate 1: the daemon must already be installed on /setting (main install lib ran first). */
+    int64_t sn = read_all(DAEMON_PATH, g_verify, sizeof(g_verify));
+    if (sn <= 0) { out_s("!! ABORT: /setting/opengated not installed (run the install step first)\n"); return; }
+    out_s("daemon present: bytes="); out_dec(sn); out_s("\n");
+
+    /* Gate 2: live read-only self-check MUST pass before ANY /usr write. */
+    sys_unlink(DAEMON_SELFCHECK);
+    int sc_rc = system(DAEMON_PATH " --self-check");
+    out_s("--- live /setting/opengated --self-check (system_rc="); out_dec(sc_rc); out_s(") ---\n");
+    int64_t cn = -1;
+    int sc_pass = 0;
+    for (int w = 0; w < 25; w++) {
+        cn = read_all(DAEMON_SELFCHECK, g_verify, sizeof(g_verify) - 1);
+        if (cn > 0) {
+            g_verify[cn] = '\0';
+            static const char pass_tok[] = "SELF_CHECK_PASS=1";
+            uint64_t tlen = sizeof(pass_tok) - 1u;
+            for (uint64_t i = 0; i + tlen <= (uint64_t)cn; i++) {
+                if (eq_bytes(g_verify + i, (const uint8_t *)pass_tok, tlen)) { sc_pass = 1; break; }
+            }
+            if (sc_pass) break;
+        }
+        usleep(100000u);
+    }
+    if (cn > 0) out_raw((const char *)g_verify, (uint64_t)cn);
+    else out_s("(no selfcheck log)\n");
+    out_s("--- end self-check ---\n");
+    sys_unlink(DAEMON_SELFCHECK);
+    if (!sc_pass) { out_s("!! ABORT: LIVE SELF-CHECK FAILED (0 writes to /usr!)\n"); return; }
+    out_s("LIVE_SELFCHECK_GATE: PASS\n");
+
+    /* Read libIMDB.so and classify: factory stock, already-ours, or unknown. */
+    int64_t in = read_all(IMDB_PATH, g_buf, sizeof(g_buf));
+    if (in != (int64_t)IMDB_SIZE) { out_s("!! ABORT: libIMDB.so unexpected size="); out_dec(in); out_s("\n"); return; }
+    uint8_t ish[32];
+    sha256_compute(g_buf, IMDB_SIZE, ish);
+    out_s("cur_libIMDB_sha256="); out_sha(ish); out_s("\n");
+    int imdb_stock = eq_bytes(ish, SHA_IMDB_STOCK, 32);
+
+    static const char   NAME_STOCK[] = "libInfraGetVersion.so";            /* 21 chars + NUL = sizeof 22 */
+    static const uint8_t NAME_OURS[21] = { 'l','i','b','o','p','e','n','g','a','t','e','.','s','o',
+                                           0,0,0,0,0,0,0 };                  /* "libopengate.so" + 7 NUL */
+    int64_t off_stock = find_bytes(g_buf, IMDB_SIZE, (const uint8_t *)NAME_STOCK, sizeof(NAME_STOCK) - 1u);
+    int64_t off_ours  = find_bytes(g_buf, IMDB_SIZE, NAME_OURS, 21u);
+
+    /* Idempotent: already repointed to our lib AND the lib is present & correct -> nothing to do. */
+    if (off_ours >= 0) {
+        int64_t ln = read_all(OLD_OG_SO, g_verify, sizeof(g_verify));
+        uint8_t lsha[32];
+        if (ln == (int64_t)OG_SLOT51_LEN &&
+            (sha256_compute(g_verify, OG_SLOT51_LEN, lsha), eq_bytes(lsha, OG_SLOT51_SHA256, 32))) {
+            out_s("slot-51 already points to libopengate.so and the lib is correct: nothing to do\n");
+            out_s("OUTCOME: PERMANENT_INSTALL_DONE\n");
+            blink_tally(2);
+            return;
+        }
+        out_s("!! ABORT: libIMDB points to libopengate.so but the lib is missing/wrong (uninstall then retry)\n");
+        return;
+    }
+    if (!imdb_stock || off_stock < 0) {
+        out_s("!! ABORT: libIMDB.so is neither factory-stock nor ours -- unknown state (uninstall then retry)\n");
+        return;
+    }
+
+    /* 1. Back up factory-stock libIMDB.so to /setting (always-RW) BEFORE any /usr mutation, so
+     *    uninstall can restore it byte-exact even if the /usr .stock copy is absent. */
+    if (write_all_sync(IMDB_BAK_SET, g_buf, IMDB_SIZE, 0644) != 0) {
+        out_s("!! ABORT: failed writing /setting/libIMDB.so.stock backup (0 writes to /usr)\n");
+        return;
+    }
+    {
+        uint8_t bsha[32];
+        if (read_all(IMDB_BAK_SET, g_verify, sizeof(g_verify)) != (int64_t)IMDB_SIZE ||
+            (sha256_compute(g_verify, IMDB_SIZE, bsha), !eq_bytes(bsha, SHA_IMDB_STOCK, 32))) {
+            out_s("!! ABORT: /setting/libIMDB.so.stock verify failed (0 writes to /usr)\n");
+            sys_unlink(IMDB_BAK_SET);
+            return;
+        }
+    }
+    out_s("backup: verified stock libIMDB.so saved to /setting/libIMDB.so.stock\n");
+
+    /* 2. Remount /usr RW */
+    int64_t mr = sys_remount("/usr", MS_REMOUNT);
+    out_s("remount /usr RW rc="); out_dec(mr); out_s("\n");
+    if (mr != 0) { out_s("!! ABORT: cannot remount /usr RW\n"); return; }
+
+    /* 3. Write the launcher lib to /usr/lib/libopengate.so and verify its SHA. */
+    if (write_all_sync(OLD_OG_SO, OG_SLOT51_PAYLOAD, OG_SLOT51_LEN, 0755) != 0) {
+        out_s("!! ABORT: failed writing /usr/lib/libopengate.so\n");
+        goto remount_ro;
+    }
+    {
+        uint8_t lsha[32];
+        if (read_all(OLD_OG_SO, g_verify, sizeof(g_verify)) != (int64_t)OG_SLOT51_LEN ||
+            (sha256_compute(g_verify, OG_SLOT51_LEN, lsha), !eq_bytes(lsha, OG_SLOT51_SHA256, 32))) {
+            out_s("!! ERROR: /usr/lib/libopengate.so SHA mismatch -- removing it\n");
+            sys_unlink(OLD_OG_SO);
+            goto remount_ro;
+        }
+        out_s("/usr/lib/libopengate.so written & verified: bytes="); out_dec((int64_t)OG_SLOT51_LEN);
+        out_s(" sha256="); out_sha(lsha); out_s("\n");
+    }
+
+    /* 4. Repoint libIMDB slot-51 name in place (21 bytes at off_stock), size unchanged. */
+    if (pwrite_at_sync(IMDB_PATH, NAME_OURS, 21u, off_stock) != 0) {
+        out_s("!! ERROR: libIMDB slot-51 repoint write failed -- removing lib\n");
+        sys_unlink(OLD_OG_SO);
+        goto remount_ro;
+    }
+    sys_sync();
+    drop_caches();
+
+    /* 5. Verify: libIMDB is still IMDB_SIZE and the 21-byte field now reads our name. */
+    {
+        int64_t vn = read_all(IMDB_PATH, g_verify, sizeof(g_verify));
+        if (vn != (int64_t)IMDB_SIZE ||
+            find_bytes(g_verify, IMDB_SIZE, NAME_OURS, 21u) != off_stock) {
+            out_s("!! ERROR: libIMDB repoint verify failed -- restoring stock from /setting backup\n");
+            (void)restore_stock_file(IMDB_PATH, IMDB_TMP, IMDB_BAK_USR, IMDB_BAK_SET, IMDB_SIZE, SHA_IMDB_STOCK, "libIMDB.so");
+            sys_unlink(OLD_OG_SO);
+            goto remount_ro;
+        }
+        uint8_t fsha[32];
+        sha256_compute(g_verify, IMDB_SIZE, fsha);
+        out_s("final_libIMDB_sha256="); out_sha(fsha); out_s(" (slot-51 -> libopengate.so @off="); out_dec(off_stock); out_s(")\n");
+    }
+    out_s("OUTCOME: PERMANENT_INSTALL_DONE\n");
+    blink_tally(2);
+
+remount_ro:
+    sys_sync();
+    int64_t ro = sys_remount("/usr", MS_REMOUNT | MS_RDONLY);
+    out_s("remount /usr RO rc="); out_dec(ro); out_s("\n");
+}
+#elif !MODE_UNINSTALL
 static void do_install(void) {
     out_s("readcheck 1 level 96\n");
     int64_t uid = sc6(NR_geteuid, 0, 0, 0, 0, 0, 0);
@@ -423,9 +627,10 @@ static void do_install(void) {
     uint8_t bsha[32];
     sha256_compute(g_bt_buf, BT_STOCK_SIZE, bsha);
     out_s("cur_bt_sha256="); out_sha(bsha); out_s("\n");
-    int bt_is_stock   = eq_bytes(bsha, SHA_BT_STOCK, 32);
-    int bt_is_patched = eq_bytes(bsha, OG_BT_INPLACE_SHA256, 32);
-    if (!bt_is_stock && !bt_is_patched) {
+    int bt_is_stock    = eq_bytes(bsha, SHA_BT_STOCK, 32);
+    int bt_is_patched  = eq_bytes(bsha, OG_BT_INPLACE_SHA256, 32);
+    int bt_is_oldpatch = eq_bytes(bsha, SHA_BT_OLDPATCH, 32);
+    if (!bt_is_stock && !bt_is_patched && !bt_is_oldpatch) {
         out_s("!! ABORT: /usr/bin/startBTCore.sh SHA mismatch (0 writes to /usr)\n");
         return;
     }
@@ -446,7 +651,10 @@ static void do_install(void) {
     sys_unlink(OLD_OG_SO);
     sys_unlink(OLD_OG_DAEMON);
 
-    /* Step 5: Save verified stock startBTCore.sh backup on /setting (NOT /usr!) */
+    /* Step 5: Save a verified stock startBTCore.sh backup on /setting (NOT /usr!) when the current file
+     * is stock. (When starting from a prior patch the on-disk file is not stock, so no backup is made
+     * here -- the uninstall lib embeds the stock bytes and restores in-place regardless, so uninstall
+     * works even after a factory reset wiped /setting.) */
     if (bt_is_stock) {
         if (write_all_sync(BT_BAK_SET, g_bt_buf, BT_STOCK_SIZE, 0644) != 0) {
             out_s("!! ABORT: failed writing /setting/startBTCore.sh.stock\n");
@@ -507,14 +715,24 @@ static void do_uninstall(void) {
     int bt_stock = (bn == (int64_t)BT_STOCK_SIZE) &&
                    (sha256_compute(g_buf, BT_STOCK_SIZE, bsha), eq_bytes(bsha, SHA_BT_STOCK, 32));
     if (!bt_stock) {
-        uint8_t ksha[32];
-        if (read_all(BT_BAK_SET, g_buf, sizeof(g_buf)) != (int64_t)BT_STOCK_SIZE ||
-            (sha256_compute(g_buf, BT_STOCK_SIZE, ksha), !eq_bytes(ksha, SHA_BT_STOCK, 32))) {
-            out_s("!! ABORT: no verified stock /setting/startBTCore.sh.stock backup found\n");
+        /* Current file is not stock (a prior in-place patch). Restore from the EMBEDDED factory-stock
+         * bytes in-place -- works even if /setting was wiped by a factory reset (no backup needed).
+         * Guards: the embedded bytes must be exactly our verified 503-byte stock, and the on-disk file
+         * must be 503 B (so we only ever overwrite the 503-byte in-place slot, never a foreign file). */
+        uint8_t esha[32];
+        sha256_compute(OG_BT_STOCK, OG_BT_STOCK_LEN, esha);
+        if (OG_BT_STOCK_LEN != BT_STOCK_SIZE ||
+            !eq_bytes(esha, OG_BT_STOCK_SHA256, 32) ||
+            !eq_bytes(OG_BT_STOCK_SHA256, SHA_BT_STOCK, 32)) {
+            out_s("!! ABORT: embedded stock startBTCore.sh invalid\n");
             goto remount_ro;
         }
-        out_s("restoring stock startBTCore.sh IN-PLACE from /setting/startBTCore.sh.stock\n");
-        if (write_inplace_sync(BT_PATH, g_buf, BT_STOCK_SIZE) != 0) {
+        if (bn != (int64_t)BT_STOCK_SIZE) {
+            out_s("!! ABORT: /usr/bin/startBTCore.sh unexpected size; refusing to touch /usr\n");
+            goto remount_ro;
+        }
+        out_s("restoring stock startBTCore.sh IN-PLACE from embedded factory bytes\n");
+        if (write_inplace_sync(BT_PATH, OG_BT_STOCK, OG_BT_STOCK_LEN) != 0) {
             out_s("!! ABORT: in-place restore of startBTCore.sh failed\n");
             goto remount_ro;
         }
@@ -532,6 +750,9 @@ static void do_uninstall(void) {
     sys_unlink(OLD_OG_DAEMON);
     sys_unlink(OG_PERSIST_PATH);
     sys_unlink("/setting/open_gate_dsq.dat");
+    sys_unlink("/setting/opengated_boot.txt");   /* DIAG boot trace */
+    sys_unlink("/setting/opengated.lock");        /* slot-51 single-instance flock file */
+    sys_unlink("/setting/og_slot51.txt");         /* slot-51 seeding/boot marker */
     sys_unlink("/setting/opengate_boot.rle");
     sys_unlink("/setting/og_nocard.1");
     sys_unlink("/setting/og_nocard.2");
@@ -570,7 +791,9 @@ static void run_main(void) {
     if (fd < 0) return;
     g_fd = fd;
     g_tot = 0;
-#if !MODE_UNINSTALL
+#if MODE_SLOT51
+    do_slot51();
+#elif !MODE_UNINSTALL
     do_install();
 #else
     do_uninstall();

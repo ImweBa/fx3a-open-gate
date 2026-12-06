@@ -22,6 +22,7 @@
 #define OG_DATA_MODE "open_gate.dat"
 #define OG_DATA_DSQ  "open_gate_dsq.dat"
 #define OG_DATA_RLE  "opengate_boot.rle"
+#define OG_DATA_BOOT "opengated_boot.txt"   /* DIAG boot trace */
 
 static int join(char *out, int cap, const char *dir, const char *leaf) {
     int n = snprintf(out, (size_t)cap, "%s/%s", dir, leaf);
@@ -127,6 +128,7 @@ int og_remove_self(const struct og_safety_cfg *cfg) {
     unmark(cfg->setting_dir, OG_DATA_MODE);
     unmark(cfg->setting_dir, OG_DATA_DSQ);
     unmark(cfg->setting_dir, OG_DATA_RLE);
+    unmark(cfg->setting_dir, OG_DATA_BOOT);
     /* Effective only if the binary is actually gone. */
     struct stat st;
     return (stat(cfg->daemon_path, &st) != 0 && errno == ENOENT) ? 0 : -1;

@@ -1,6 +1,6 @@
 #!/bin/bash
 # FX3A 2.02 - RAM-ONLY test (reversible; writes NOTHING to flash, a cold boot clears it).
-# In Photo mode: a SHORT C1 press (~0.4 s, hold then release) toggles Normal <-> Open Gate.
+# In Photo mode: HOLD C1 ~1.5 s (then release) toggles Normal <-> Open Gate.
 cd "$(dirname "$0")" || exit 1
 HERE="$PWD"
 close() { echo; read -r -p "Press Return to close. "; exit "${1:-0}"; }
