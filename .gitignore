@@ -1,6 +1,7 @@
 # build artifacts / generated
 deploy_permanent/og_payload.h
 deploy_permanent/og_payload_lean.h
+deploy_permanent/og_bt_stock.h
 deploy_permanent/opengated
 deploy_permanent/opengated_lean
 *.o
