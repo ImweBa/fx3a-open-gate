@@ -17,6 +17,11 @@
 #define OG_NOCARD_1  "og_nocard.1"    /* Rule A: "previous boot had no card" marker */
 #define OG_NOCARD_2  "og_nocard.2"    /* must never exist; presence is a doubt -> Rule C */
 #define OG_CLAIM     "opengated.boot.claim"  /* Rule D: one-helper-per-boot claim, on RAM disk */
+/* Persistent data files the loader may create on /setting. Removal must delete these too, so an
+ * auto-removal (2 crashes) leaves ZERO stale state behind -- the manual uninstaller already does. */
+#define OG_DATA_MODE "open_gate.dat"
+#define OG_DATA_DSQ  "open_gate_dsq.dat"
+#define OG_DATA_RLE  "opengate_boot.rle"
 
 static int join(char *out, int cap, const char *dir, const char *leaf) {
     int n = snprintf(out, (size_t)cap, "%s/%s", dir, leaf);
@@ -117,6 +122,11 @@ int og_remove_self(const struct og_safety_cfg *cfg) {
     unmark(cfg->setting_dir, OG_ATTEMPT_3);
     unmark(cfg->setting_dir, OG_NOCARD_1);
     unmark(cfg->setting_dir, OG_NOCARD_2);
+    /* Also delete the persistent data files, so a crash-removal can't leave a stale mode or
+     * de-squeeze ratio that a later install would re-read and re-apply. */
+    unmark(cfg->setting_dir, OG_DATA_MODE);
+    unmark(cfg->setting_dir, OG_DATA_DSQ);
+    unmark(cfg->setting_dir, OG_DATA_RLE);
     /* Effective only if the binary is actually gone. */
     struct stat st;
     return (stat(cfg->daemon_path, &st) != 0 && errno == ENOENT) ? 0 : -1;

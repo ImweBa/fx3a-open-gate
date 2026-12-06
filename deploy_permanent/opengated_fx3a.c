@@ -1193,6 +1193,7 @@ static const struct og_dsq_preset g_dsq_presets[OG_DSQ_COUNT] = {
     {  1u,  3u, 134u, 213u, 120u, 240u, "DE-SQUEEZE: 2.00X + AF" },
 };
 
+static void dsq_load(uint32_t *out_idx) __attribute__((unused));
 static void dsq_load(uint32_t *out_idx) {
     *out_idx = 0u;
     int fd = open(OG_DSQ_PATH, O_RDONLY);
@@ -2251,7 +2252,12 @@ int main(int argc, char **argv) {
      * SD override card (OPENGATE.*) can still force a mode for that one boot. */
     uint32_t boot_mode = OG_MODE_OFF;
     int has_override = check_override(&boot_mode);
-    dsq_load(&g_dsq_idx);
+    /* V5.2: de-squeeze fully disabled. g_dsq_idx stays 0 forever -- we never load a saved ratio
+     * (a stale /setting/open_gate_dsq.dat is ignored) and never apply any stretch on open-gate
+     * entry. This removes the "enter open gate -> magenta frame -> power-off" crash caused by a
+     * leftover de-squeeze ratio being written on top of the 3:2 crop. Use the camera's own native
+     * anamorphic de-squeeze display for anamorphic lenses. */
+    g_dsq_idx = 0u;
     g_want_mode = boot_mode;
     write_status_file(&im, 99, 0, "boot_ready_normal");
 
