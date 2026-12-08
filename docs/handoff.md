@@ -34,6 +34,15 @@ re-maintien → Normal. Chaque vrai redémarrage repart en Normal.
   branche `main`). Contient la V8 ; les règles de loader du kit upstream (fichier
   `AGENTS.md` / `CLAUDE.md`) sont condensées dans `SAFETY.md` ; lanceurs génériques
   (`install.command`, `deploy_permanent/`).
+- **Licence & crédits (amont) :** le repo est **GPL v3** (dérivé du kit GPL v3
+  `ArcaneLantern/fx3-open-gate-test` — site designs, record header, resolver `readcheck`,
+  méthode d'écriture av-cam, runner USB, règles A–E). Crédits dans `LICENSE` + `NOTICE` +
+  section *License & credits* du README : le kit et ses contributeurs (Seibeltron,
+  jeromykovatana, ProjectFaceroll) + **Sony-PMCA-RE** (ma1co, MIT, via le kit). La source
+  correspondante des libs est committée (`og_payload*.h`, `og_bt_stock.h`,
+  `emu/gen_sites_fx3a_v2.py`). Le `startBTCore.sh` d'usine de Sony est embarqué dans la lib
+  d'uninstall **uniquement pour la restauration** (fichier Sony non modifié, noté dans NOTICE).
+  → **tout nouveau portage reste GPL v3 et garde ces crédits.**
 
 > ⚠️ **Prérequis non-code mais vital :** le **Bluetooth doit être ON** (Mode avion OFF) sur
 > la caméra, sinon le hook (dans le script de démarrage Bluetooth) n'est jamais exécuté et
@@ -117,7 +126,8 @@ boot + extinction normale ; (3) **le Bluetooth OFF** empêchait le hook de tourn
     tourne au resume (chercher dans `libIMDB.so` slot 51 `GetVersion_res` — mais côté
     *détection* seulement, pas comme launcher, puisque le launcher slot-51 est mort) ; ou un
     fichier horodaté comparé à l'uptime réel lu autrement que via `snsc_boot_time`.
-- **Pour le FX3 (nouvelle cible demandée) :** voir §7, c'est le gros morceau à venir.
+- **Portages à venir (FX3, puis FX30 et FX6) :** voir §7. Même méthode, firmware différent →
+  re-résoudre les sites par modèle. FX30/FX6 : voir §7.5.
 
 ---
 
@@ -200,6 +210,24 @@ boot + extinction normale ; (3) **le Bluetooth OFF** empêchait le hook de tourn
 - Ne jamais écrire en **MOVIE**. Ne jamais réintroduire la boucle d'auto-ré-application ~1 s.
 - Activer le **Bluetooth** avant d'espérer voir le hook tourner.
 - Prouver en **RAM** avant de flasher.
+
+### 7.5 Au-delà du FX3 : FX30 et FX6
+
+Même famille Sony Cinema Line → **la couche (daemon permanent, bascule C1, A–E, uninstall)
+se porte de la même façon** ; seuls changent le firmware et donc les adresses/sites.
+
+- **FX30** (APS-C) : très proche du FX3A côté système (même génération). Attention : capteur
+  **APS-C** → la géométrie open-gate (ratio, crop, `outsz`/encoder) et les records L5 sont
+  **différents**, à re-résoudre entièrement. Le reste (im.elf, snapshot, hook `startBTCore.sh`
+  + Bluetooth ON, carte NVMe) devrait être identique — **à vérifier** sur son firmware déballé.
+- **FX6** (plein format, boîtier différent) : vérifier d'abord que l'**architecture est bien la
+  même** (im.elf, « Warm Boot Image », script de démarrage BT). Le boîtier et les boutons
+  diffèrent → le **code touche** (ici C1 = 0x66) et les bus d'entrée peuvent changer ; la routine
+  `find_c1_addrs` re-scanne de toute façon, mais confirmer le mapping bouton. Sites open-gate à
+  re-résoudre comme pour les autres.
+- **Dans tous les cas :** déballer le firmware du modèle → confirmer §7.1 → re-résoudre les sites
+  (§7.2) → recompiler (§7.3) → **RAM test puis flash**, Bluetooth ON. Chaque portage **reste GPL
+  v3** et conserve les crédits amont (voir §2).
 
 ---
 
