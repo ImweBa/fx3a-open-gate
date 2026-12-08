@@ -20,6 +20,20 @@ bootloader. It must **never** weaken a safety check to make something pass. It m
 imaging tables while the camera is in Movie mode (the live video pipeline). RAM-first validation on the
 real body is required before any flash.
 
+### Install-time vs. runtime (honest scope note)
+
+These capability limits describe the **runtime loader** (`/setting/opengated`), and it honors them: at
+runtime it never remounts or writes `/usr`.
+
+The **one-time installer**, however, does something the kit's original rules (§2) list as off-limits
+for a loader: it remounts `/usr` read-write and rewrites **one Sony file**, `/usr/bin/startBTCore.sh`,
+with a 503-byte in-place edit (same inode/blocks) that adds a single guarded launch line. This is a
+deliberate, documented exception, not a loader behaviour. Mitigations: the original file is saved at
+install time **and** the stock bytes are embedded in the uninstaller, so `uninstall.command` restores
+the exact factory file in place (even after a factory reset); the edit is conditional and backgrounded,
+so it cannot block boot; and it is never written outside the install step. Users flashing a camera
+should understand that the install modifies this one system file on flash.
+
 ## Anti-brick gate (Rules A–E)
 
 Two empty counter files are used as a watchdog. On every boot, before any change is applied:

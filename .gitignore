@@ -1,11 +1,13 @@
-# build artifacts / generated
-deploy_permanent/og_payload.h
-deploy_permanent/og_payload_lean.h
-deploy_permanent/og_bt_stock.h
+# build artifacts
 deploy_permanent/opengated
 deploy_permanent/opengated_lean
 *.o
 *.obj
+
+# NOTE: the generated headers og_payload.h, og_payload_lean.h and og_bt_stock.h
+# are intentionally committed (not ignored): under the GPL they are part of the
+# corresponding source for the prebuilt libJit_fx3_*.so. Regenerate them with
+# deploy_permanent/build_deploy_fx3a.py + emu/gen_sites_fx3a_v2.py.
 
 # working output
 out/

@@ -1,0 +1,52 @@
+fx3a-open-gate
+==============
+
+This project is free software released under the GNU General Public License
+version 3 (see the LICENSE file). It is a derivative work: it adapts site data,
+record definitions, ported helper code and loader-safety rules from the
+fx3-open-gate-test kit, which is licensed under the GPL v3.
+
+Copyright notices
+-----------------
+
+Copyright (C) 2026 ImweBa
+  - New work in this repository: the permanent-loader packaging, the in-place
+    startBTCore.sh boot hook, the C1 hold toggle, the two-state daemon behaviour,
+    the installer/uninstaller, the A-E anti-brick spine wiring, and the FX3A 2.02
+    site port/regeneration.
+
+Copyright (C) the contributors of ArcaneLantern/fx3-open-gate-test (GPL v3)
+  https://github.com/ArcaneLantern/fx3-open-gate-test
+  - Open-gate / output-size / encoder / rear-screen / XAVC S-I / playback / NR
+    site designs, the stored-record header definitions, the readcheck record
+    resolver, the av-cam level-29/30 code-write method, the USB helper protocol
+    and runner, and the loader-safety rules (AGENTS.md / CLAUDE.md, Rules A-E)
+    that SAFETY.md condenses.
+  Contributors whose specific designs are used here include:
+    - Chris Seibel (Seibeltron)  - 3:2 in-camera playback fix (avdec32_fx3_v1, PR 12)
+    - jeromykovatana             - playback aspect fix (avdec32_fx3_v2, PR 22) and
+                                   the JIRITSU_MOUNT fallback (PR 16)
+    - ProjectFaceroll            - FX3 PAL 25p sensor mode 0x820 design (PR 3),
+                                   part of the L5 records/cells
+
+Third-party dependency (not redistributed in this repository)
+-------------------------------------------------------------
+
+Sony-PMCA-RE  -  Copyright (c) 2015 ma1co  -  MIT License
+  https://github.com/ma1co/Sony-PMCA-RE
+  This tool does not talk to the camera itself. Every deploy run (install,
+  uninstall, status, compat, ramtest) reaches the camera through the USB runner
+  of the fx3-open-gate-test kit, which vendors Sony-PMCA-RE (pinned at commit
+  a82f5ba) to switch the camera into service mode and send each library. We do
+  not bundle PMCA-RE here; it ships with the kit. If it is ever bundled with this
+  repository, its MIT LICENSE file and copyright notice must be kept alongside it.
+
+Sony's factory file (unmodified, included for recovery only)
+------------------------------------------------------------
+
+libJit_fx3_uninstall.so embeds Sony's factory /usr/bin/startBTCore.sh verbatim
+(503 bytes) solely so that `uninstall.command` can restore the camera's original
+file in place even when a factory reset has wiped the backup saved at install
+time. This is Sony's own unmodified file; it is the property of Sony and is not
+covered by this project's GPL v3 license. It is present for recovery, not as part
+of the modifiable source of this work.
