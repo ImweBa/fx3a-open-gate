@@ -1,3 +1,5 @@
+https://youtu.be/PR6wI2avkFc
+
 # FX3A Open Gate (permanent)
 
 Permanent **Open Gate 3:2** recording for the **Sony ILME-FX3A** (firmware **2.02**), with matching
