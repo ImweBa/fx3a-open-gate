@@ -45,6 +45,9 @@ static int mark(const char *dir, const char *leaf) {
     if (join(p, sizeof(p), dir, leaf) != 0) return -1;
     int fd = open(p, O_WRONLY | O_CREAT, 0600);
     if (fd < 0) return (errno == EEXIST) ? 0 : -1;
+    /* Persist the crash note to flash before returning: the known failure is a power-off right after
+     * the magenta frame, and a note that never reached flash would silently lose that strike. */
+    (void)fsync(fd);
     close(fd);
     return 0;
 }

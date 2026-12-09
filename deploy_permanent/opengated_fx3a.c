@@ -160,6 +160,8 @@ static uint32_t g_apply_count = 0;
 static int      g_ae_inert = 0;        /* A-E: this boot must apply nothing (Rule A first no-card boot) */
 static int      g_ae_noted = 0;        /* A-E: an uncleared crash note is outstanding this boot */
 static uint32_t g_last_apply_tick = 0; /* A-E: loop tick of the last successful write-apply */
+static uint32_t g_note_tick = 0;       /* A-E: loop tick when the outstanding crash note was written */
+static int      g_note_im_pid = 0;     /* A-E: im.elf pid that was alive when that note was written */
 
 /* --ram-test mode: USB-kit-style transient run. Changes RAM only (im.elf process + av-cam via
  * /dev/mem), writes NOTHING to /setting flash, and on SIGINT/SIGTERM restores stock bytes and
@@ -885,13 +887,11 @@ static int reconcile(struct og_libs *libs, struct og_im *im, uint32_t target_mod
     int rc = ctx_open(&ctx, libs, im);
     if (rc != OG_OK) { ctx_close(&ctx); return rc; }
 
-    /* Safety gate: read im.elf appFw.so *sysmode directly. Refuse in Movie mode (3). */
+    /* Safety gate: read im.elf appFw.so *sysmode directly. Refuse in Movie mode (the live video
+     * pipeline). Re-read periodically in the write loop too -- the dial can move to Movie mid-apply. */
     uint32_t sysmode = FX3_SYSMODE_MOVIE;
     if (im_read_u32(ctx.fd_im_mem, im->appfw_base + FX3_APPFW_SYSMODE_OFF, &sysmode) != 0 ||
-        sysmode == FX3_SYSMODE_MOVIE) {
-        ctx_close(&ctx);
-        return OG_ERR_IN_MOVIE;
-    }
+        sysmode == FX3_SYSMODE_MOVIE) { ctx_close(&ctx); return OG_ERR_IN_MOVIE; }
 
     uint8_t cur[64];
     for (uint32_t i = 0; i < FX3_GUARD_COUNT; i++) {
@@ -930,45 +930,32 @@ static int reconcile(struct og_libs *libs, struct og_im *im, uint32_t target_mod
 
     uint32_t n_touched = 0;
     for (uint32_t i = 0; i < FX3_SITE_COUNT; i++) {
+        /* The mode dial can move to Movie mid-apply. Writing the imaging tables while the live video
+         * pipeline starts crashes the camera, so re-read sysmode periodically and bail (with a full
+         * rollback) the moment we see Movie -- not just once at the top of reconcile(). */
+        if ((i & 31u) == 0u) {
+            uint32_t sm = FX3_SYSMODE_MOVIE;
+            if (im_read_u32(ctx.fd_im_mem, im->appfw_base + FX3_APPFW_SYSMODE_OFF, &sm) != 0 ||
+                sm == FX3_SYSMODE_MOVIE) { rc = OG_ERR_IN_MOVIE; goto rb_sites; }
+        }
         const struct fx3_site *s = &FX3_SITES[i];
         uint8_t want = want_site_on(target_mode, s->grp);
         if (g_start_state[i] == want) continue;
         const uint8_t *bytes = FX3_POOL + (want ? s->new_off : s->old_off);
-        rc = dom_write_verify(&ctx, s->dom, s->addr, bytes, s->len);
-        if (rc != OG_OK) {
-            for (int32_t k = (int32_t)n_touched - 1; k >= 0; k--) {
-                uint16_t idx = g_touched[k];
-                const struct fx3_site *rs = &FX3_SITES[idx];
-                const uint8_t *rb = FX3_POOL + (g_start_state[idx] ? rs->new_off : rs->old_off);
-                if (dom_write_verify(&ctx, rs->dom, rs->addr, rb, rs->len) != OG_OK) {
-                    ctx_close(&ctx);
-                    return OG_ERR_ROLLBACK_FAILED;
-                }
-            }
-            ctx_close(&ctx);
-            return rc;
-        }
+        /* Record the site as touched BEFORE the write, so a write that fails mid-way (a partial
+         * 64-byte line) is restored to its start-state bytes by the ordered, verified rollback too. */
         g_touched[n_touched++] = (uint16_t)i;
+        rc = dom_write_verify(&ctx, s->dom, s->addr, bytes, s->len);
+        if (rc != OG_OK) goto rb_sites;
     }
+
+    /* The stored records come right after the loop, whose periodic Movie check ran within the last
+     * 32 sites, so the window before these two 0x15c-byte writes is already small. */
 
     /* Then the stored records (NEW design bytes for open gate, STOCK for off; run-time preserved). */
     for (uint32_t r = 0; r < N_RECS; r++) {
         rc = l5_write_record(&ctx, &l5loc, r, want_rec ? 1 : 0, l5save[r]);
-        if (rc != OG_OK) {
-            for (uint32_t rr = 0; rr < N_RECS; rr++)
-                if (l5_written[rr]) (void)l5_restore_record(&ctx, &l5loc, rr, l5save[rr]);
-            for (int32_t k = (int32_t)n_touched - 1; k >= 0; k--) {
-                uint16_t idx = g_touched[k];
-                const struct fx3_site *rs = &FX3_SITES[idx];
-                const uint8_t *rb = FX3_POOL + (g_start_state[idx] ? rs->new_off : rs->old_off);
-                if (dom_write_verify(&ctx, rs->dom, rs->addr, rb, rs->len) != OG_OK) {
-                    ctx_close(&ctx);
-                    return OG_ERR_ROLLBACK_FAILED;
-                }
-            }
-            ctx_close(&ctx);
-            return rc;
-        }
+        if (rc != OG_OK) goto rb_records;   /* undo the records already written, then the sites */
         l5_written[r] = 1;
     }
 
@@ -977,6 +964,28 @@ static int reconcile(struct og_libs *libs, struct og_im *im, uint32_t target_mod
 #endif
     ctx_close(&ctx);
     return OG_OK;
+
+rb_records:
+    /* Undo the records we wrote, verifying each restore -- a failed restore is a hard error. */
+    for (uint32_t rr = 0; rr < N_RECS; rr++) {
+        if (l5_written[rr] && l5_restore_record(&ctx, &l5loc, rr, l5save[rr]) != OG_OK) {
+            ctx_close(&ctx);
+            return OG_ERR_ROLLBACK_FAILED;
+        }
+    }
+rb_sites:
+    /* Undo the fixed-address sites we wrote, in reverse order. */
+    for (int32_t k = (int32_t)n_touched - 1; k >= 0; k--) {
+        uint16_t idx = g_touched[k];
+        const struct fx3_site *rs = &FX3_SITES[idx];
+        const uint8_t *rb = FX3_POOL + (g_start_state[idx] ? rs->new_off : rs->old_off);
+        if (dom_write_verify(&ctx, rs->dom, rs->addr, rb, rs->len) != OG_OK) {
+            ctx_close(&ctx);
+            return OG_ERR_ROLLBACK_FAILED;
+        }
+    }
+    ctx_close(&ctx);
+    return rc;
 }
 
 /* Optional user-replaceable 640x480 24-bit Windows BMP boot splash (OPENGATE_BOOT.BMP).
@@ -1185,14 +1194,17 @@ struct og_dsq_preset {
     const char *banner;
 };
 
+/* De-squeeze is disabled (g_dsq_idx is always 0; use the camera's native anamorphic display instead),
+ * so only preset [0] is ever referenced and its banner only appears in diagnostics. The other rows'
+ * banners are dead data -- left empty to keep the flashed lean daemon under the USB LIB_MAX cap. */
 static const struct og_dsq_preset g_dsq_presets[OG_DSQ_COUNT] = {
-    {  2u,  3u,  26u, 428u,   0u, 480u, "DE-SQUEEZE: OFF (3:2)"  }, /* exact S16 bytes */
-    {  1u,  2u,  80u, 320u,  60u, 360u, "DE-SQUEEZE: 1.33X + AF" },
-    {  4u,  9u,  98u, 283u,  80u, 320u, "DE-SQUEEZE: 1.50X + AF" },
-    {  5u, 12u, 107u, 266u,  90u, 300u, "DE-SQUEEZE: 1.60X + AF" },
-    { 40u, 99u, 111u, 258u,  95u, 290u, "DE-SQUEEZE: 1.65X + AF" },
-    { 10u, 27u, 122u, 237u, 107u, 266u, "DE-SQUEEZE: 1.80X + AF" },
-    {  1u,  3u, 134u, 213u, 120u, 240u, "DE-SQUEEZE: 2.00X + AF" },
+    {  2u,  3u,  26u, 428u,   0u, 480u, "dsq off" }, /* exact S16 bytes */
+    {  1u,  2u,  80u, 320u,  60u, 360u, "" },
+    {  4u,  9u,  98u, 283u,  80u, 320u, "" },
+    {  5u, 12u, 107u, 266u,  90u, 300u, "" },
+    { 40u, 99u, 111u, 258u,  95u, 290u, "" },
+    { 10u, 27u, 122u, 237u, 107u, 266u, "" },
+    {  1u,  3u, 134u, 213u, 120u, 240u, "" },
 };
 
 static void dsq_load(uint32_t *out_idx) __attribute__((unused));
@@ -1981,6 +1993,9 @@ static int run_ram_apply(int max_step) {
             if (rc != OG_OK) {
                 fprintf(fp, "!! WRITE FAIL step=%s dom=%u addr=0x%08x len=%u rc=%d -> rolling back\n",
                         ra_step_name(step), s->dom, s->addr, s->len, rc);
+                /* the failed site is not yet counted in n_touched, so restore it here (a partial
+                 * 64-byte line may be half-written) before the ordered rollback below. */
+                (void)dom_write_verify(&ctx, s->dom, s->addr, oldb, s->len);
                 write_fail = 1; break;
             }
             wr[reg]++; step_wrote++; n_touched++;
@@ -1995,6 +2010,9 @@ static int run_ram_apply(int max_step) {
                 if (rc != OG_OK) {
                     fprintf(fp, "!! L5 record write FAIL mode=%s addr=0x%08x rc=%d -> rolling back\n",
                             r == 0 ? "0x820" : "0x8c0", l5loc.addr[r], rc);
+                    /* l5save[r] already holds record r's pre-write bytes; restore the failed record
+                     * too (it is not flagged in l5_written[], so the rollback below would skip it). */
+                    (void)l5_restore_record(&ctx, &l5loc, r, l5save[r]);
                     write_fail = 1; break;
                 }
                 l5_written[r] = 1; step_wrote++;
@@ -2169,11 +2187,13 @@ static void dump_card_probe(int present) {
 }
 
 /* Rule B: note one crash-attempt per boot, just before the first camera write. 0 ok; <0 => remove. */
-static int ae_pre_write(void) {
+static int ae_pre_write(uint32_t tick, int im_pid) {
     if (g_ram_test) return 0;   /* RAM-test: no loader counters, no flash writes */
     if (g_ae_noted) return 0;
     if (og_note_attempt(&OG_CFG) < 0) return -1;
     g_ae_noted = 1;
+    g_note_tick = tick;         /* Rule B countdown starts at the write, not at the last apply */
+    g_note_im_pid = im_pid;     /* and is tied to the im.elf that was alive for this write */
     return 0;
 }
 
@@ -2375,7 +2395,7 @@ int main(int argc, char **argv) {
             g_ae_inert = 1;                          /* first no-card boot: apply nothing, stay installed */
             g_want_mode = OG_MODE_OFF;
             boot_mark("inert_nocard_C1_disabled");
-            write_status_file(&im, 99, 0, "ae_run_stock_nocard");
+            write_status_file(&im, 99, 0, "ae_nocard");
         }
     }
 
@@ -2418,7 +2438,7 @@ int main(int argc, char **argv) {
                     g_applied_once = 0;        /* re-arm the Normal/C1 path (OFF writes nothing more) */
                     hold_ticks = 0;
                     toggled_while_held = 0;
-                    write_status_file(&im, 99, 0, "resume_reset_to_normal");
+                    write_status_file(&im, 99, 0, "resume_normal");
                 }
                 g_last_boot_time = bt;
             }
@@ -2449,7 +2469,7 @@ int main(int argc, char **argv) {
                 g_applied_once = 0;          /* re-arm the Normal/C1 path (OFF writes nothing) */
                 hold_ticks = 0;
                 toggled_while_held = 0;
-                write_status_file(&im, 99, 0, "restart_reset_to_normal");
+                write_status_file(&im, 99, 0, "restart_normal");
             }
             continue;
         }
@@ -2487,11 +2507,11 @@ int main(int argc, char **argv) {
             g_applied_once = 1;
             g_last_apply_tick = tick;
             find_c1_addrs(fd_im_ro, &im);
-            write_status_file(&im, sysmode, 0, "boot_stock_normal_c1_armed");
+            write_status_file(&im, sysmode, 0, "boot_normal");
         } else if (!g_applied_once && sysmode != FX3_SYSMODE_MOVIE && !g_ae_inert) {
-            if (g_want_mode != OG_MODE_OFF && ae_pre_write() != 0) {  /* Rule B/C note before first write */
+            if (g_want_mode != OG_MODE_OFF && ae_pre_write(tick, im.pid) != 0) {  /* Rule B/C note before first write */
                 og_remove_self(&OG_CFG);
-                write_status_file(&im, sysmode, 0, "ae_note_fail_remove");
+                write_status_file(&im, sysmode, 0, "ae_note_fail");
                 return 0;
             }
             if (g_dsq_idx != 0u) (void)apply_desqueeze_ratio(&libs, &im, 0u); /* normalize S16 before reconcile */
@@ -2514,7 +2534,7 @@ int main(int argc, char **argv) {
                 if (!g_splash_shown) {
                     g_splash_shown = 1;
                     show_boot_splash(&im, fd_im_ro);
-                    write_status_file(&im, sysmode, 0, "applied_boot_splash");
+                    write_status_file(&im, sysmode, 0, "applied_splash");
                 }
             } else {
                 write_status_file(&im, sysmode, 0, "apply_retry");
@@ -2542,9 +2562,9 @@ int main(int argc, char **argv) {
                         if (mode_has_open_gate(g_cur_mode) && !mode_has_open_gate(next_mode) && g_dsq_idx != 0u) {
                             (void)apply_desqueeze_ratio(&libs, &im, 0u);
                         }
-                        if (next_mode != OG_MODE_OFF && ae_pre_write() != 0) { /* Rule B/C note before a write */
+                        if (next_mode != OG_MODE_OFF && ae_pre_write(tick, im.pid) != 0) { /* Rule B/C note before a write */
                             og_remove_self(&OG_CFG);
-                            write_status_file(&im, sysmode, 1, "ae_note_fail_remove");
+                            write_status_file(&im, sysmode, 1, "ae_note_fail");
                             return 0;
                         }
                         int rc = reconcile(&libs, &im, next_mode);
@@ -2583,8 +2603,12 @@ int main(int argc, char **argv) {
             toggled_while_held = 0;
         }
 
-        /* Rule B: clear the crash note once the camera app has stayed up ~60s since the last apply. */
-        if (g_ae_noted && g_applied_once && (uint32_t)(tick - g_last_apply_tick) >= 600u) {
+        /* Rule B: clear the crash note only once the SAME im.elf that was alive when the note was
+         * written has stayed up ~60 s SINCE THE NOTE (not since some older apply). If im.elf restarted
+         * (crash / wake), its pid changes, so the note is kept and counts as a strike on the next boot:
+         * a crash is never silently forgiven, and a failed toggle's fresh note is not wiped in the same
+         * loop pass by a stale apply tick. */
+        if (g_ae_noted && im.pid == g_note_im_pid && (uint32_t)(tick - g_note_tick) >= 600u) {
             og_clear_attempts(&OG_CFG);
             g_ae_noted = 0;
         }
