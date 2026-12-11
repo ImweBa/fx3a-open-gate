@@ -24,10 +24,18 @@ re-maintien → Normal. Chaque vrai redémarrage repart en Normal.
   (patch 503 o de `/usr/bin/startBTCore.sh`, aucun fichier neuf sur `/usr`, `libIMDB`
   intact). De-squeeze **retiré** (plus de magenta). Reboot → Normal (cold boot OK ;
   warm boot = résidu accepté, voir §5).
-- **Validation hors-ligne :** A–E anti-brick **25/25** sur les octets exacts V8 ; selftests
+- **Validation hors-ligne :** A–E anti-brick **25/25** sur les octets exacts du daemon ; selftests
   USB install/uninstall **15/15** ; toutes les libs < 65520 o.
-- **Empreintes SHA-256 V8 :** daemon lean `36453f65…`, lib install `7f077cd1…`,
-  lib uninstall `fec6bf8e…`.
+- **Empreintes SHA-256 :** daemon lean `ee02cc67…`, lib install `4bce913f…`,
+  lib uninstall `fec6bf8e…` (daemon + install mis à jour par les correctifs d'audit ci-dessous ;
+  uninstall/status inchangés).
+- **Audit sécurité (danucalovj) — correctifs 🔴 appliqués :** (1) `reconcile()` re-teste le mode
+  Movie périodiquement pendant l'application (plus seulement au début) et le rollback restaure aussi
+  l'item échoué, avec vérification ; (2) Rule B durcie : la croix de crash n'est effacée que si le
+  **même** `im.elf` est resté vivant ~60 s depuis la croix (liée à son pid + au tick de la croix), et
+  `mark()` fait `fsync` pour que la croix atteigne la flash. Points 🟠/🟡 restants (override OFF,
+  killall mid-apply, RAM-test écrit la trace sur `/setting`, chemin du status, docs) laissés à une PR
+  de suivi.
 - **Empreintes `startBTCore.sh` :** stock `e3fabc3c…` · patch V1–V4 `5d351573…` ·
   patch V5–V8 `cd69dd9c…`. L'installeur V8 accepte les trois en entrée et réécrit en V8.
 - **Dépôt GitHub :** `~/Desktop/DEPOT/fx3a-open-gate` (`github.com/ImweBa/fx3a-open-gate`,

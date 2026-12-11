@@ -266,7 +266,7 @@ Ces limites sont **fondamentales** sur ce firmware sans reverse-engineering plus
 | V6 / V7 | slot-51 (nouvelle lib sur `/usr`) pour survivre au warm boot | **abandonné** (fichier neuf sur `/usr` ne survit pas) |
 | **V8** | daemon propre **2 modes @ maintien 1,5 s** + **injection V3 in-place** ; installeur tolère l'ancien patch ; uninstall embarque le stock | **version finale livrée** |
 
-**Empreintes V8** : daemon lean `36453f65…`, lib install `7f077cd1…`, lib uninstall `fec6bf8e…`.
+**Empreintes V8** : daemon lean `ee02cc67…`, lib install `4bce913f…`, lib uninstall `fec6bf8e…`.
 Validation hors-ligne : A–E 25/25 sur les octets exacts V8, selftests USB 15/15, toutes les
 libs < 65520 o.
 
