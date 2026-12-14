@@ -20,3 +20,8 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# companion USB kit fetched by setup_kit.command (separate upstream project, GPLv3;
+# not part of this repo and never committed here -- it is downloaded at setup time)
+/fx3-open-gate-test/
+/fx3-open-gate-test-main/
