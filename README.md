@@ -21,9 +21,20 @@ pipeline is live.
 ## Requirements
 
 - macOS, Python 3.10+.
-- The companion **USB kit** (`fx3-open-gate-test`) available locally — place it beside this repo, or
-  point `FX3_KIT_DIR` at it. Run the kit's `macos/setup.command` once first (builds its venv).
+- The companion **USB kit** (`fx3-open-gate-test`). You don't need to download it separately —
+  just run **`setup_kit.command`** once (see "First-time setup" below) and it fetches the kit and
+  builds its environment for you. (Advanced: if you already have the kit, point `FX3_KIT_DIR` at it.)
 - The camera connected over USB and **not** in Movie mode.
+
+## First-time setup (run once)
+
+Double-click **`setup_kit.command`**. It downloads the companion USB kit
+([ArcaneLantern/fx3-open-gate-test](https://github.com/ArcaneLantern/fx3-open-gate-test), a separate
+GPLv3 project) next to this folder and builds its Python environment. It writes nothing to your
+camera. After it finishes, the `*.command` scripts below find the kit automatically.
+
+> If macOS says the file is from an unidentified developer, right-click it → **Open**, or run
+> `bash setup_kit.command` in Terminal.
 
 ## Installation (do this in order)
 
